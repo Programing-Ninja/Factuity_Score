@@ -1,0 +1,21 @@
+torch
+transformers
+accelerate
+bitsandbytes
+sentencepiece
+protobuf
+huggingface_hub
+safetensors
+einops
+anchoreddecode
+numpy
+pandas
+scipy
+tqdm
+rich
+aiohttp
+uvloop; platform_system != "Windows"
+python-dotenv
+datasets
+rouge-score
+datasketch
