@@ -10,6 +10,7 @@ einops
 anchoreddecode
 numpy
 pandas
+matplotlib
 scipy
 tqdm
 rich

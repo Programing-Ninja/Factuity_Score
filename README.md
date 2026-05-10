@@ -40,6 +40,8 @@ The default settings use 4-bit loading and small batches for lower-memory GPUs:
 QUANTIZATION=4bit
 BATCH_SIZE=2
 NUM_PROMPTS=15
+PROMPT_SAMPLE_MODE=stratified_random
+PROMPT_SEED=42
 ```
 
 On a high-memory GPU, use full precision weights with:

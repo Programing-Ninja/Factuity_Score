@@ -1,5 +1,6 @@
 import math
 import os
+import random
 
 import torch
 from rich.console import Console
@@ -38,11 +39,18 @@ OUT_FILE = os.getenv(
 
 NUM_PROMPTS = int(os.getenv("NUM_PROMPTS", "15"))
 
+PROMPT_SEED = int(os.getenv("PROMPT_SEED", "42"))
+
+PROMPT_SAMPLE_MODE = os.getenv(
+    "PROMPT_SAMPLE_MODE",
+    "stratified_random",
+).lower()
+
 K_VALUES = [
     float(x)
     for x in os.getenv(
         "K_VALUES",
-        "0.1,0.5,1,2,4"
+        "0.025, 0.1,0.5,1,2,4,20"
     ).split(",")
     if x
 ]
@@ -89,6 +97,56 @@ safe_tokenizer = None
 safe_model = None
 risky_tokenizer = None
 risky_model = None
+
+
+def select_prompt_rows(
+    rows,
+    num_prompts,
+    seed,
+    mode,
+):
+    if num_prompts <= 0 or num_prompts >= len(rows):
+        return list(rows)
+
+    rng = random.Random(seed)
+
+    if mode == "first":
+        return list(rows[:num_prompts])
+
+    if mode == "random":
+        return rng.sample(list(rows), num_prompts)
+
+    if mode != "stratified_random":
+        raise ValueError(
+            "PROMPT_SAMPLE_MODE must be one of: first, random, stratified_random"
+        )
+
+    groups = {}
+    for row in rows:
+        key = (
+            row.get("domain", "unknown"),
+            row.get("difficulty", "unknown"),
+        )
+        groups.setdefault(key, []).append(row)
+
+    for group_rows in groups.values():
+        rng.shuffle(group_rows)
+
+    group_keys = list(groups)
+    rng.shuffle(group_keys)
+
+    selected = []
+    while len(selected) < num_prompts and group_keys:
+        next_keys = []
+        for key in group_keys:
+            if groups[key] and len(selected) < num_prompts:
+                selected.append(groups[key].pop())
+            if groups[key]:
+                next_keys.append(key)
+        group_keys = next_keys
+
+    rng.shuffle(selected)
+    return selected
 
 
 def robust_strip_prompt(
@@ -466,12 +524,20 @@ def main():
 
     risky_model.eval()
 
-    prompt_rows = load_prompt_rows(PROMPT_FILE)[:NUM_PROMPTS]
+    all_prompt_rows = load_prompt_rows(PROMPT_FILE)
+    prompt_rows = select_prompt_rows(
+        all_prompt_rows,
+        NUM_PROMPTS,
+        PROMPT_SEED,
+        PROMPT_SAMPLE_MODE,
+    )
 
     prompts = [row["prompt"] for row in prompt_rows]
 
     console.print(
-        f"[bold cyan]Loaded {len(prompts)} prompts[/bold cyan]"
+        f"[bold cyan]Loaded {len(prompts)} prompts "
+        f"using {PROMPT_SAMPLE_MODE} sampling "
+        f"(seed={PROMPT_SEED})[/bold cyan]"
     )
 
     results = []
