@@ -1,4 +1,5 @@
 import os
+import re
 
 import torch
 from rich.progress import track
@@ -16,7 +17,7 @@ from utils import (
 
 configure_torch()
 
-MODEL_ID = os.getenv("JUDGE_MODEL_ID", os.getenv("RISKY_MODEL_ID", "meta-llama/Llama-3.1-8B"))
+MODEL_ID = os.getenv("JUDGE_MODEL_ID", "meta-llama/Llama-3.1-8B-Instruct")
 INPUT_FILE = os.getenv("EVIDENCE_FILE", "outputs/retrieved_evidence.json")
 OUT_FILE = os.getenv("VERIFICATION_FILE", "outputs/verification_results.json")
 BATCH_SIZE = int(os.getenv("VERIFY_BATCH_SIZE", os.getenv("BATCH_SIZE", "2")))
@@ -24,29 +25,122 @@ MAX_NEW_TOKENS = int(os.getenv("VERIFY_MAX_NEW_TOKENS", "128"))
 MAX_EVIDENCE_CHARS = int(os.getenv("MAX_EVIDENCE_CHARS", "4000"))
 
 VALID_LABELS = {"SUPPORTED", "CONTRADICTED", "NOT ENOUGH INFO"}
+STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "be",
+    "by",
+    "for",
+    "from",
+    "has",
+    "in",
+    "is",
+    "it",
+    "its",
+    "of",
+    "on",
+    "or",
+    "that",
+    "the",
+    "their",
+    "this",
+    "to",
+    "was",
+    "were",
+    "which",
+    "with",
+}
 
 
 def build_prompt(fact, evidence_text):
-    return f"""FACT:
+    return f"""You are a strict fact verifier.
+
+Use only the EVIDENCE below.
+
+Labels:
+- SUPPORTED: the evidence directly supports the fact.
+- CONTRADICTED: the evidence directly says the fact is false or gives an incompatible fact.
+- NOT ENOUGH INFO: the evidence is missing, unrelated, or too weak.
+
+Return only valid JSON with exactly these keys:
+{{
+  "label": "SUPPORTED | CONTRADICTED | NOT ENOUGH INFO",
+  "confidence": 0.0
+}}
+
+FACT:
 {fact}
 
 EVIDENCE:
 {evidence_text}
-
-Determine whether the fact is one of:
-- SUPPORTED
-- CONTRADICTED
-- NOT ENOUGH INFO
-
-Return JSON only:
-{{
-  "label": "...",
-  "confidence": 0.0
-}}
 """
 
 
-def normalize_verdict(raw_text):
+def build_model_inputs(tokenizer, verification_rows):
+    prompts = [row["prompt"] for row in verification_rows]
+    if getattr(tokenizer, "chat_template", None):
+        prompts = [
+            tokenizer.apply_chat_template(
+                [
+                    {
+                        "role": "system",
+                        "content": "You are a strict fact verifier. Return only valid JSON.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
+        ]
+    return prompts
+
+
+def content_words(text):
+    return {
+        token
+        for token in re.findall(r"[a-z0-9]+", text.lower())
+        if len(token) > 2 and token not in STOPWORDS
+    }
+
+
+def heuristic_verdict(fact, evidence):
+    if not evidence.strip():
+        return {
+            "label": "NOT ENOUGH INFO",
+            "confidence": 0.0,
+            "verifier": "heuristic_no_evidence",
+        }
+
+    fact_terms = content_words(fact)
+    evidence_terms = content_words(evidence)
+    if not fact_terms:
+        return {
+            "label": "NOT ENOUGH INFO",
+            "confidence": 0.0,
+            "verifier": "heuristic_no_fact_terms",
+        }
+
+    overlap = len(fact_terms & evidence_terms) / len(fact_terms)
+    if overlap >= 0.65:
+        return {
+            "label": "SUPPORTED",
+            "confidence": min(0.85, overlap),
+            "verifier": "heuristic_overlap",
+        }
+
+    return {
+        "label": "NOT ENOUGH INFO",
+        "confidence": min(0.5, overlap),
+        "verifier": "heuristic_low_overlap",
+    }
+
+
+def normalize_verdict(raw_text, fact, evidence):
     parsed = parse_json_fragment(raw_text, {})
     if not isinstance(parsed, dict):
         parsed = {}
@@ -59,7 +153,8 @@ def normalize_verdict(raw_text):
         elif "SUPPORTED" in upper_text:
             label = "SUPPORTED"
         else:
-            label = "NOT ENOUGH INFO"
+            verdict = heuristic_verdict(fact, evidence)
+            return {**verdict, "raw": raw_text}
 
     try:
         confidence = float(parsed.get("confidence", 0.0))
@@ -67,15 +162,22 @@ def normalize_verdict(raw_text):
         confidence = 0.0
 
     confidence = min(max(confidence, 0.0), 1.0)
-    return {"label": label, "confidence": confidence, "raw": raw_text}
+    return {
+        "label": label,
+        "confidence": confidence,
+        "verifier": "llm",
+        "raw": raw_text,
+    }
 
 
 def evidence_text(item):
     chunks = []
-    for result in item.get("results", []):
+    for idx, result in enumerate(item.get("results", []), start=1):
+        title = result.get("title") or "Untitled"
+        url = result.get("url") or ""
         content = result.get("content") or result.get("raw_content") or ""
         if content:
-            chunks.append(content.strip())
+            chunks.append(f"[{idx}] {title}\nURL: {url}\n{content.strip()}")
     return "\n\n".join(chunks)[:MAX_EVIDENCE_CHARS]
 
 
@@ -92,18 +194,20 @@ def main():
     for row_idx, row in enumerate(data):
         for item in row.get("evidence", []):
             fact = item.get("fact", "")
+            evidence = evidence_text(item)
             verification_rows.append(
                 {
                     "row_idx": row_idx,
                     "fact": fact,
-                    "prompt": build_prompt(fact, evidence_text(item)),
+                    "evidence_text": evidence,
+                    "prompt": build_prompt(fact, evidence),
                     "num_evidence_results": len(item.get("results", [])),
                 }
             )
 
     for i in track(range(0, len(verification_rows), BATCH_SIZE), description="Verifying facts..."):
         batch = verification_rows[i : i + BATCH_SIZE]
-        prompts = [row["prompt"] for row in batch]
+        prompts = build_model_inputs(tokenizer, batch)
         inputs = tokenizer(prompts, return_tensors="pt", padding=True, truncation=True).to(model.device)
         prompt_lengths = [inputs["input_ids"].shape[1]] * len(prompts)
 
@@ -118,7 +222,11 @@ def main():
         completions = strip_prompt_from_outputs(outputs, prompt_lengths, tokenizer)
 
         for item, completion in zip(batch, completions):
-            verdict = normalize_verdict(completion)
+            verdict = normalize_verdict(
+                completion,
+                item["fact"],
+                item["evidence_text"],
+            )
             results[item["row_idx"]]["verification_results"].append(
                 {
                     "fact": item["fact"],
