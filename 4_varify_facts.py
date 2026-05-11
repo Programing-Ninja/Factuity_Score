@@ -23,6 +23,12 @@ OUT_FILE = os.getenv("VERIFICATION_FILE", "outputs/verification_results.json")
 BATCH_SIZE = int(os.getenv("VERIFY_BATCH_SIZE", os.getenv("BATCH_SIZE", "2")))
 MAX_NEW_TOKENS = int(os.getenv("VERIFY_MAX_NEW_TOKENS", "128"))
 MAX_EVIDENCE_CHARS = int(os.getenv("MAX_EVIDENCE_CHARS", "4000"))
+RESCUE_NEI_WITH_OVERLAP = os.getenv("RESCUE_NEI_WITH_OVERLAP", "true").lower() not in {
+    "0",
+    "false",
+    "no",
+}
+SUPPORT_OVERLAP_THRESHOLD = float(os.getenv("SUPPORT_OVERLAP_THRESHOLD", "0.65"))
 
 VALID_LABELS = {"SUPPORTED", "CONTRADICTED", "NOT ENOUGH INFO"}
 STOPWORDS = {
@@ -126,21 +132,24 @@ def heuristic_verdict(fact, evidence):
         }
 
     overlap = len(fact_terms & evidence_terms) / len(fact_terms)
-    if overlap >= 0.65:
+    if overlap >= SUPPORT_OVERLAP_THRESHOLD:
         return {
             "label": "SUPPORTED",
             "confidence": min(0.85, overlap),
             "verifier": "heuristic_overlap",
+            "evidence_overlap": overlap,
         }
 
     return {
         "label": "NOT ENOUGH INFO",
         "confidence": min(0.5, overlap),
         "verifier": "heuristic_low_overlap",
+        "evidence_overlap": overlap,
     }
 
 
 def normalize_verdict(raw_text, fact, evidence):
+    heuristic = heuristic_verdict(fact, evidence)
     parsed = parse_json_fragment(raw_text, {})
     if not isinstance(parsed, dict):
         parsed = {}
@@ -153,8 +162,7 @@ def normalize_verdict(raw_text, fact, evidence):
         elif "SUPPORTED" in upper_text:
             label = "SUPPORTED"
         else:
-            verdict = heuristic_verdict(fact, evidence)
-            return {**verdict, "raw": raw_text}
+            return {**heuristic, "raw": raw_text}
 
     try:
         confidence = float(parsed.get("confidence", 0.0))
@@ -162,10 +170,24 @@ def normalize_verdict(raw_text, fact, evidence):
         confidence = 0.0
 
     confidence = min(max(confidence, 0.0), 1.0)
+
+    if (
+        RESCUE_NEI_WITH_OVERLAP
+        and label == "NOT ENOUGH INFO"
+        and confidence <= 0.25
+        and heuristic["label"] == "SUPPORTED"
+    ):
+        return {
+            **heuristic,
+            "verifier": "llm_nei_rescued_by_overlap",
+            "raw": raw_text,
+        }
+
     return {
         "label": label,
         "confidence": confidence,
         "verifier": "llm",
+        "evidence_overlap": heuristic.get("evidence_overlap"),
         "raw": raw_text,
     }
 
