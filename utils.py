@@ -82,10 +82,21 @@ def get_quantization_config():
     )
 
 
+def hf_token_kwargs():
+    kwargs = {}
+    token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+    if token:
+        kwargs["token"] = token
+    if os.getenv("HF_LOCAL_FILES_ONLY", "false").lower() in {"1", "true", "yes"}:
+        kwargs["local_files_only"] = True
+    return kwargs
+
+
 def model_kwargs():
     kwargs = {
         "device_map": "auto" if torch.cuda.is_available() else None,
         **get_attention_kwargs(),
+        **hf_token_kwargs(),
     }
     quantization_config = get_quantization_config()
     if quantization_config is None:

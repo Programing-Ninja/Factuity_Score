@@ -7,6 +7,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from utils import (
     configure_torch,
+    hf_token_kwargs,
     load_json,
     model_kwargs,
     parse_json_fragment,
@@ -29,6 +30,11 @@ RESCUE_NEI_WITH_OVERLAP = os.getenv("RESCUE_NEI_WITH_OVERLAP", "true").lower() n
     "no",
 }
 SUPPORT_OVERLAP_THRESHOLD = float(os.getenv("SUPPORT_OVERLAP_THRESHOLD", "0.65"))
+USE_LLM_VERIFIER = os.getenv("USE_LLM_VERIFIER", "true").lower() not in {
+    "0",
+    "false",
+    "no",
+}
 
 VALID_LABELS = {"SUPPORTED", "CONTRADICTED", "NOT ENOUGH INFO"}
 STOPWORDS = {
@@ -203,11 +209,52 @@ def evidence_text(item):
     return "\n\n".join(chunks)[:MAX_EVIDENCE_CHARS]
 
 
-def main():
-    print(f"Loading verification model: {MODEL_ID}")
-    tokenizer = prepare_tokenizer(AutoTokenizer.from_pretrained(MODEL_ID))
-    model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **model_kwargs())
+def print_runtime_config():
+    print("Verification config:", flush=True)
+    print(f"  input: {INPUT_FILE}", flush=True)
+    print(f"  output: {OUT_FILE}", flush=True)
+    print(f"  judge model: {MODEL_ID}", flush=True)
+    print(f"  use LLM verifier: {USE_LLM_VERIFIER}", flush=True)
+    print(f"  batch size: {BATCH_SIZE}", flush=True)
+    print(f"  max new tokens: {MAX_NEW_TOKENS}", flush=True)
+    print(f"  max evidence chars: {MAX_EVIDENCE_CHARS}", flush=True)
+    print(f"  rescue NEI with overlap: {RESCUE_NEI_WITH_OVERLAP}", flush=True)
+    print(f"  support overlap threshold: {SUPPORT_OVERLAP_THRESHOLD}", flush=True)
+    print(f"  cuda available: {torch.cuda.is_available()}", flush=True)
+    if torch.cuda.is_available():
+        print(f"  cuda device: {torch.cuda.get_device_name(0)}", flush=True)
+        print(f"  cuda capability: {torch.cuda.get_device_capability(0)}", flush=True)
+
+
+def load_verifier():
+    if not USE_LLM_VERIFIER:
+        print("Skipping LLM verifier; using overlap heuristic only.", flush=True)
+        return None, None
+
+    print(f"Loading tokenizer: {MODEL_ID}", flush=True)
+    tokenizer = prepare_tokenizer(
+        AutoTokenizer.from_pretrained(
+            MODEL_ID,
+            **hf_token_kwargs(),
+        )
+    )
+    print("Tokenizer loaded.", flush=True)
+
+    kwargs = model_kwargs()
+    visible_kwargs = {
+        key: ("<set>" if key == "token" else str(value))
+        for key, value in kwargs.items()
+    }
+    print(f"Loading model with kwargs: {visible_kwargs}", flush=True)
+    model = AutoModelForCausalLM.from_pretrained(MODEL_ID, **kwargs)
     model.eval()
+    print("Model loaded and set to eval().", flush=True)
+    return tokenizer, model
+
+
+def main():
+    print_runtime_config()
+    tokenizer, model = load_verifier()
 
     data = load_json(INPUT_FILE)
     results = [{**row, "verification_results": []} for row in data]
@@ -226,6 +273,23 @@ def main():
                     "num_evidence_results": len(item.get("results", [])),
                 }
             )
+
+    print(f"Prepared {len(verification_rows)} facts for verification.", flush=True)
+
+    if not USE_LLM_VERIFIER:
+        for item in verification_rows:
+            verdict = heuristic_verdict(item["fact"], item["evidence_text"])
+            results[item["row_idx"]]["verification_results"].append(
+                {
+                    "fact": item["fact"],
+                    "num_evidence_results": item["num_evidence_results"],
+                    **verdict,
+                    "raw": "",
+                }
+            )
+        save_json(OUT_FILE, results)
+        print(f"Saved to {OUT_FILE}", flush=True)
+        return
 
     for i in track(range(0, len(verification_rows), BATCH_SIZE), description="Verifying facts..."):
         batch = verification_rows[i : i + BATCH_SIZE]
